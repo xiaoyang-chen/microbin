@@ -8,6 +8,88 @@
 
 {%- endif %}
 
+<style>
+    img[data-previewable] {
+        cursor: zoom-in;
+        touch-action: manipulation;
+    }
+
+    .microbin-preview-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483647;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 2rem;
+        background: rgba(0, 0, 0, 0.88);
+        cursor: zoom-out;
+    }
+
+    .microbin-preview-overlay img {
+        width: auto;
+        height: auto;
+        max-width: 100%;
+        max-height: 100%;
+        object-fit: contain;
+        border-radius: 4px;
+        box-shadow: 0 8px 40px rgba(0, 0, 0, 0.6);
+        cursor: zoom-out;
+    }
+</style>
+<script>
+    (function () {
+        let overlay = null;
+        let overlayImage = null;
+
+        function closePreview() {
+            if (!overlay) return;
+            overlay.style.display = "none";
+            overlayImage.removeAttribute("src");
+            document.body.style.overflow = "";
+        }
+
+        function ensureOverlay() {
+            if (overlay) return overlay;
+            overlay = document.createElement("div");
+            overlay.className = "microbin-preview-overlay";
+            overlay.setAttribute("role", "dialog");
+            overlay.setAttribute("aria-modal", "true");
+            overlayImage = document.createElement("img");
+            overlayImage.alt = "";
+            overlay.appendChild(overlayImage);
+            overlay.addEventListener("click", closePreview);
+            document.body.appendChild(overlay);
+            return overlay;
+        }
+
+        function openPreview(image) {
+            ensureOverlay();
+            overlayImage.src = image.currentSrc || image.src;
+            overlayImage.alt = image.alt || "";
+            overlay.style.display = "flex";
+            document.body.style.overflow = "hidden";
+        }
+
+        function previewableImage(target) {
+            return target instanceof HTMLImageElement && target.hasAttribute("data-previewable")
+                ? target
+                : null;
+        }
+
+        document.addEventListener("dblclick", function (event) {
+            const image = previewableImage(event.target);
+            if (!image) return;
+            event.preventDefault();
+            openPreview(image);
+        });
+
+        document.addEventListener("keydown", function (event) {
+            if (event.key === "Escape") closePreview();
+        });
+    })();
+</script>
+
 </body>
 
 </html>

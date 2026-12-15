@@ -577,6 +577,8 @@
                 const image = document.createElement("img");
                 image.src = objectUrl;
                 image.alt = file.name;
+                image.dataset.previewable = "";
+                image.title = "{{ "Double-click to preview"|t }}";
                 const caption = document.createElement("figcaption");
                 caption.textContent = file.name;
                 caption.title = file.name;

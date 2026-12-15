@@ -234,6 +234,7 @@ static ZH: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
         "Copy Text" => "复制文本",
         "Copy Redirect" => "复制跳转链接",
         "Download" => "下载",
+        "Double-click to preview" => "双击预览",
         "Back to Upload" => "返回上传页",
         "QR" => "二维码",
         "Gallery" => "图库",

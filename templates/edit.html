@@ -375,6 +375,8 @@
                 image.className = "embed-media";
                 image.src = objectUrl;
                 image.alt = file.name;
+                image.dataset.previewable = "";
+                image.title = "{{ "Double-click to preview"|t }}";
                 const meta = document.createElement("div");
                 meta.className = "file-meta";
                 const name = document.createElement("small");
