@@ -90,6 +90,53 @@
     })();
 </script>
 
+<script>
+    (function () {
+        const select = document.getElementById("expiration");
+        if (!select) return;
+
+        // 与 src/endpoints/create.rs 的 expiration_to_timestamp 保持一致。
+        const expirySeconds = {
+            "1min": 60,
+            "10min": 600,
+            "1hour": 3600,
+            "24hour": 86400,
+            "3days": 259200,
+            "1week": 604800,
+            "1month": 2592000,
+            "6months": 15552000,
+            "1year": 31536000,
+            "2years": 63072000,
+            "4years": 126144000,
+            "8years": 252288000,
+            "16years": 504576000
+        };
+        const label = "{{ "Valid until"|t }}";
+        const never = "{{ "Never Expire"|t }}";
+
+        function pad(value) {
+            return String(value).padStart(2, "0");
+        }
+
+        function formatTime(timestamp) {
+            const date = new Date(timestamp * 1000);
+            return pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " +
+                pad(date.getHours()) + ":" + pad(date.getMinutes());
+        }
+
+        const now = Math.floor(Date.now() / 1000);
+        select.querySelectorAll("option").forEach(function (option) {
+            const value = option.value;
+            if (value === "never") {
+                option.textContent = label + "(" + never + ")";
+            } else if (Object.prototype.hasOwnProperty.call(expirySeconds, value)) {
+                option.textContent = option.textContent.trim() + " " + label + "(" +
+                    formatTime(now + expirySeconds[value]) + ")";
+            }
+        });
+    })();
+</script>
+
 </body>
 
 </html>

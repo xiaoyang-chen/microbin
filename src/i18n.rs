@@ -250,6 +250,7 @@ static ZH: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
         "Content" => "内容",
         "Key" => "标识",
         "Valid" => "有效",
+        "Valid until" => "有效期",
         "Hits" => "访问次数",
         "Status" => "状态",
         "Version" => "版本",

@@ -331,6 +331,27 @@ impl Pasta {
         }
     }
 
+    /// 与 [`Self::expiration_as_string`] 相同，但精确到秒。
+    pub fn expiration_as_string_with_seconds(&self) -> String {
+        if self.expiration == 0 {
+            String::from("Never")
+        } else {
+            Local.timestamp_opt(self.expiration, 0).map(|date| {
+                format!(
+                    "{:02}-{:02} {:02}:{:02}:{:02}",
+                    date.month(),
+                    date.day(),
+                    date.hour(),
+                    date.minute(),
+                    date.second(),
+                )
+            }).earliest().unwrap_or_else(|| {
+                log::error!("Failed to process expiration");
+                String::from("Never")
+            })
+        }
+    }
+
     /// 距上次读取的完整文案，例如「10 seconds ago」/「10 秒前」。
     pub fn last_read_time_ago_as_string(&self) -> String {
         Self::ago_as_string(self.seconds_since_last_read(), false)

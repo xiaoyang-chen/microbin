@@ -22,6 +22,11 @@
 </div>
 <div style="float: right; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
   <a href="{{ args.public_path_as_str()  }}/uploaded/{{pasta.id_as_animals()}}"><i>{{pasta.id_as_animals()}}</i></a>
+  {% if pasta.expiration == 0 %}
+  <span class="pasta-expiration" title="{{ "Expiration"|t }}">{{ "Valid until"|t }}({{ "Never Expire"|t }})</span>
+  {% else %}
+  <span class="pasta-expiration" title="{{ "Expiration"|t }}">{{ "Valid until"|t }}({{ pasta.expiration_as_string_with_seconds() }})</span>
+  {% endif %}
   {% if args.public_path_as_str() != "" %}
   <button id="copy-url-button" class="small-button">{{ "Copy URL"|t }}</button>
   {%- endif %}
@@ -501,6 +506,25 @@ pasta.file_embeddable() && !pasta.attachments.is_some() %}
     padding-left: 0.8rem;
     padding-right: 0.8rem;
     cursor: pointer;
+  }
+
+  .pasta-expiration {
+    font-size: smaller;
+    color: #2975D2;
+    background: rgba(41, 117, 210, 0.1);
+    border: 1px solid rgba(41, 117, 210, 0.28);
+    border-radius: 4px;
+    padding: 0.1rem 0.4rem;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    .pasta-expiration {
+      color: #79b8ff;
+      background: rgba(121, 184, 255, 0.12);
+      border-color: rgba(121, 184, 255, 0.3);
+    }
   }
 
   .save-success-notice {
