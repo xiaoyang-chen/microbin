@@ -198,8 +198,11 @@
         </div>
         {% endif %}
 
-        <div style="float: right; height: 90px; justify-content: end;">
+        <div style="float: right; height: 90px;">
             <label for="password_field"></label><br>
+            <input type="button" id="cancel-button" value="{{ "Cancel"|t }}"
+                onclick="window.location.href='{{ args.public_path_as_str() }}/uploaded/{{pasta.id_as_animals()}}'"
+                style="background-color: #2975D2; color: white; margin-right: 0.5rem;" />
             <input id="submit-button" type="submit" value="{{ "Save"|t }}"
                 style="background-color: #2975D2; color: white;" />
         </div>

@@ -316,7 +316,7 @@ pasta.file_embeddable() && !pasta.attachments.is_some() %}
   function wrapStringInCodeLines(str) {
     const lines = str.split(/\r?\n/); // split the string into an array of lines
     const wrappedLines = lines.map((line) => `<code-line>${line}</code-line>`); // wrap each line in a "code-line" tag
-    return wrappedLines.join("\n"); // join the wrapped lines back into a single string with line breaks
+    return wrappedLines.join(""); // code-line 是块级元素，不需要额外的换行文本节点
   }
 
   const decodeEntity = (inputStr) => {
@@ -402,21 +402,27 @@ pasta.file_embeddable() && !pasta.attachments.is_some() %}
 <style>
   code-line {
     counter-increment: line;
-    text-align: right;
-    float: left;
-    clear: left;
+    position: relative;
+    display: block;
+    padding-left: 2.2rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   code-line::before {
     content: counter(line);
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    box-sizing: border-box;
     display: inline-block;
-    padding-left: auto;
-    margin-left: auto;
-    text-align: left;
     width: 1.8rem;
+    padding-right: 0.3rem;
     border-right: 1px solid lightgrey;
     color: grey;
-    margin-right: 0.4rem;
+    text-align: right;
     -webkit-user-select: none;
     -moz-user-select: none;
     -ms-user-select: none;
@@ -452,6 +458,33 @@ pasta.file_embeddable() && !pasta.attachments.is_some() %}
 
   .code-container {
     position: relative;
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  .code-container > div {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .code-container pre {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .code-container pre > code {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+    max-height: 80vh;
+    overflow-x: hidden;
+    overflow-y: auto;
   }
 
   .hidden {

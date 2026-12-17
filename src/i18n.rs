@@ -224,6 +224,7 @@ static ZH: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
         "Go Home" => "返回首页",
         "Not Found" => "页面未找到",
         "Save" => "保存",
+        "Cancel" => "取消",
         "Update" => "更新",
         "Edit" => "编辑",
         "Remove" => "删除",
