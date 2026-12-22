@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::time::Duration;
 
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
@@ -47,7 +48,11 @@ impl Version {
 pub async fn fetch_latest_version() -> Result<Version, reqwest::Error> {
     let url = "https://api.microbin.eu/version/";
     let http_client = crate::util::http_client::new_async();
-    let response = http_client.get(url).send().await?;
+    let response = http_client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
     let version = response.json::<Version>().await?;
 
     Ok(version)

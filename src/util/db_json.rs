@@ -1,7 +1,7 @@
 use serde_json::json;
 use std::fs::File;
 use std::io;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
 use crate::{Pasta, ARGS};
@@ -59,24 +59,34 @@ pub fn read_all() -> Vec<Pasta> {
 }
 
 pub fn update_all(pastas: &Vec<Pasta>) {
-    save_to_file(pastas);
+    if let Err(error) = save_to_file(pastas) {
+        log::error!("Failed to save JSON database: {error}");
+    }
 }
 
-fn save_to_file(pasta_data: &Vec<Pasta>) {
+fn save_to_file(pasta_data: &Vec<Pasta>) -> io::Result<()> {
     // This uses a two stage write. First we write to a new file, if this fails
     // only the new pasta's are lost. Then we replace the current database with
     // the new file. This either succeeds or fails. The database is never left
     // in an undefined state.
     let database_path = database_path();
     let tmp_file_path = database_path.clone() + ".tmp";
-    let tmp_file = File::create(&tmp_file_path).expect(&format!(
-        "failed to create temporary database file for writing. path: {tmp_file_path}"
-    ));
+    let result = (|| -> io::Result<()> {
+        let tmp_file = File::create(&tmp_file_path)?;
+        let mut writer = BufWriter::new(tmp_file);
+        serde_json::to_writer(&mut writer, pasta_data)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        std::fs::rename(&tmp_file_path, &database_path)?;
+        Ok(())
+    })();
 
-    let writer = BufWriter::new(tmp_file);
-    serde_json::to_writer(writer, &pasta_data)
-        .expect("Should be able to write out data to database file");
-    std::fs::rename(tmp_file_path, database_path).expect("Could not update database");
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_file_path);
+    }
+    result
 }
 
 /// 把旧的「隐私分档」记录就地映射到新的权限列。
@@ -146,16 +156,17 @@ fn migrate_legacy_permissions(value: &mut serde_json::Value) -> bool {
 fn load_from_file() -> io::Result<Vec<Pasta>> {
     let database_path = database_path();
     adopt_legacy_database_file(&database_path);
-    let file = File::open(&database_path);
-    match file {
-        Ok(_) => {
-            let reader = BufReader::new(file.unwrap());
+    match File::open(&database_path) {
+        Ok(file) => {
+            let reader = BufReader::new(file);
 
             // 先按通用 JSON 读出来，才能识别并迁移旧的权限字段
-            let mut values: Vec<serde_json::Value> = match serde_json::from_reader(reader) {
-                Ok(values) => values,
-                _ => Vec::new(),
-            };
+            let mut values: Vec<serde_json::Value> = serde_json::from_reader(reader).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Failed to parse JSON database {database_path}: {error}"),
+                )
+            })?;
 
             let mut migrated = 0usize;
             for value in values.iter_mut() {
@@ -173,20 +184,24 @@ fn load_from_file() -> io::Result<Vec<Pasta>> {
 
             let mut pastas = Vec::with_capacity(values.len());
             for value in values {
-                match serde_json::from_value::<Pasta>(value) {
-                    Ok(pasta) => pastas.push(pasta),
-                    Err(error) => log::error!("Skipped an unreadable record in the JSON database: {error}"),
-                }
+                let pasta = serde_json::from_value::<Pasta>(value).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Unreadable record in JSON database {database_path}: {error}"),
+                    )
+                })?;
+                pastas.push(pasta);
             }
 
             Ok(pastas)
         }
-        Err(_) => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             log::info!("Database file {database_path} not found!");
-            save_to_file(&Vec::<Pasta>::new());
+            save_to_file(&Vec::<Pasta>::new())?;
 
             log::info!("Database file {database_path} created.");
-            load_from_file()
+            Ok(Vec::new())
         }
+        Err(error) => Err(error),
     }
 }

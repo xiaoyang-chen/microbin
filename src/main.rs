@@ -14,6 +14,7 @@ use actix_web_httpauth::middleware::HttpAuthentication;
 use chrono::Local;
 use env_logger::Builder;
 use log::LevelFilter;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::sync::Mutex;
@@ -57,8 +58,16 @@ pub mod endpoints {
     pub mod static_resources;
 }
 
+#[derive(Clone, Copy)]
+pub struct OwnerToken {
+    pub id: u64,
+    pub expiry: i64,
+}
+
 pub struct AppState {
     pub pastas: Mutex<Vec<Pasta>>,
+    pub reserved_ids: Mutex<HashSet<u64>>,
+    pub owner_tokens: Mutex<HashMap<String, OwnerToken>>,
 }
 
 /// 为每个请求协商界面语言，并建立 task-local 作用域。
@@ -130,6 +139,8 @@ async fn main() -> std::io::Result<()> {
 
     let data = web::Data::new(AppState {
         pastas: Mutex::new(read_all()),
+        reserved_ids: Mutex::new(HashSet::new()),
+        owner_tokens: Mutex::new(HashMap::new()),
     });
 
     if !ARGS.disable_telemetry {
@@ -183,12 +194,16 @@ async fn main() -> std::io::Result<()> {
             .service(
                 web::scope("")
                     .wrap(Condition::new(
-                        ARGS.auth_basic_username.is_some()
-                            && ARGS.auth_basic_username.as_ref().unwrap().trim() != "",
+                        ARGS.auth_basic_username
+                            .as_ref()
+                            .map_or(false, |value| !value.trim().is_empty())
+                            && ARGS
+                                .auth_basic_password
+                                .as_ref()
+                                .map_or(false, |value| !value.trim().is_empty()),
                         HttpAuthentication::basic(util::auth::auth_validator),
                     ))
                     .service(create::index)
-                    .service(auth_admin::auth_admin)
                     .service(auth_admin::auth_admin)
                     .service(auth_admin::auth_admin_with_status)
                     .service(edit::get_edit)

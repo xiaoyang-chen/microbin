@@ -124,7 +124,10 @@
                     <br>
                     {%- endif %}
                     {% if pasta.can_remove() %}
-                    <a href="{{ args.public_path_as_str() }}/remove/{{pasta.id_as_animals()}}">{{ "Remove"|t }}</a>
+                    <form method="POST" action="{{ args.public_path_as_str() }}/remove/{{pasta.id_as_animals()}}" enctype="multipart/form-data" style="display:inline;">
+                        <input type="hidden" name="remove" value="1" />
+                        <button type="submit" style="background:none;border:none;padding:0;color:inherit;font:inherit;text-decoration:underline;cursor:pointer;">{{ "Remove"|t }}</button>
+                    </form>
                     {%- endif %}
                 </td>
 
@@ -204,7 +207,10 @@
                         <br>
                         {%- endif %}
                         {% if pasta.can_remove() %}
-                        <a href="{{ args.public_path_as_str() }}/remove/{{pasta.id_as_animals()}}">{{ "Remove"|t }}</a>
+                        <form method="POST" action="{{ args.public_path_as_str() }}/remove/{{pasta.id_as_animals()}}" enctype="multipart/form-data" style="display:inline;">
+                            <input type="hidden" name="remove" value="1" />
+                            <button type="submit" style="background:none;border:none;padding:0;color:inherit;font:inherit;text-decoration:underline;cursor:pointer;">{{ "Remove"|t }}</button>
+                        </form>
                         {%- endif %}
                     </td>
 
@@ -258,7 +264,7 @@
             <tr>
                 <td><span class="arg-name">uploader_password</span>
                 <span class="arg-desc">{{ "Uploader password, only consulted when --readonly is on"|t }}</span></td>
-                {% if args.uploader_password.as_ref().is_some() %}
+                {% if args.uploader_password_configured() %}
                 <td>{{ "set"|t }}</td>
                 {% else %}
                 <td>{{ "unset"|t }}</td>

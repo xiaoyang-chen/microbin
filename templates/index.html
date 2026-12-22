@@ -176,8 +176,6 @@
                     <option value="rb">Ruby</option>
                     <option value="sc">Scala</option>
                     <option value="swift">Swift</option>
-                    <!-- no toml support ;-( -->
-                    <option value="json">TOML</option>
                     <option value="yaml">YAML</option>
                     <option value="json">JSON</option>
                     <option value="xml">XML</option>
@@ -248,7 +246,7 @@
             {% endif %}
         </div>
         <div>
-            {% if args.readonly %}
+            {% if args.readonly && args.uploader_password_configured() %}
             {% if status == "incorrect" %}
             <input type="password" id="uploader_password" name="uploader_password" placeholder="{{ "Incorrect password!"|t }}"
                 style="width: 100%; background-color: rgba(255, 0, 0, 0.137);" />

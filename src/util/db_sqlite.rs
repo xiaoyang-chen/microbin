@@ -207,18 +207,16 @@ pub fn select_all_from_db() -> Vec<Pasta> {
             Ok(Pasta {
                 id: row.get(0)?,
                 content: row.get(1)?,
-                file: if let (Some(file_name), Some(file_size)) = (row.get(2)?, row.get(3)?) {
-                    let file_size: u64 = file_size;
-                    if file_name != "" && file_size != 0 {
+                file: match row.get::<_, Option<String>>(2)? {
+                    Some(file_name) if !file_name.is_empty() => {
+                        let file_size = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
+                        let file_size = if file_size > 0 { file_size as u64 } else { 0 };
                         Some(PastaFile {
                             name: file_name,
                             size: ByteSize::b(file_size),
                         })
-                    } else {
-                        None
                     }
-                } else {
-                    None
+                    _ => None,
                 },
                 extension: row.get(4)?,
                 read_access: ReadAccess::from_i32(row.get(5)?),

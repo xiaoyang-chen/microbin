@@ -2,70 +2,43 @@ use actix_multipart::Multipart;
 use actix_web::{get, post, web, Error, HttpResponse};
 
 use crate::args::ARGS;
-use crate::endpoints::errors::ErrorTemplate;
-
-use crate::util::animalnumbers::to_u64;
+use crate::endpoints::errors::not_found_page;
+use crate::pasta::{parse_id, remove_attachment_dirs};
 use crate::util::auth;
 use crate::util::db::delete;
-use crate::util::hashids::to_u64 as hashid_to_u64;
 use crate::util::misc::remove_expired;
 use crate::AppState;
-use askama::Template;
-use std::fs;
+
+fn redirect_to(location: String) -> HttpResponse {
+    HttpResponse::Found()
+        .append_header(("Location", location))
+        .finish()
+}
 
 #[get("/remove/{id}")]
 pub async fn remove(data: web::Data<AppState>, id: web::Path<String>) -> HttpResponse {
-    let mut pastas = data.pastas.lock().unwrap();
-
-    let id = if ARGS.hash_ids {
-        hashid_to_u64(&id).unwrap_or(0)
-    } else {
-        to_u64(&id.into_inner()).unwrap_or(0)
+    let Some(id) = parse_id(id.as_str()) else {
+        return not_found_page();
     };
 
-    for (i, pasta) in pastas.iter().enumerate() {
-        if pasta.id == id {
-            // 需要授权才能删除的三种情况：
-            //   - write 权限要求密码
-            //   - write 权限为 refuse（一律拒绝，仅管理员密码可删）
-            //   - 该上传本身不可编辑
-            // 都先引导到密码页。
-            if pasta.write_requires_password() || pasta.write_refused() || !pasta.editable {
-                return HttpResponse::Found()
-                    .append_header((
-                        "Location",
-                        format!("{}/auth_remove_private/{}", ARGS.public_path_as_str(), pasta.id_as_animals()),
-                    ))
-                    .finish();
-            }
-
-            // remove the directory and all its contents
-            if fs::remove_dir_all(format!(
-                "{}/attachments/{}/",
-                ARGS.data_dir,
-                pasta.id_as_animals()
-            ))
-            .is_err()
-            {
-                log::error!("Failed to delete directory for {}!", pasta.id_as_animals())
-            }
-
-            // remove it from in-memory pasta list
-            pastas.remove(i);
-
-            delete(Some(&pastas), Some(id));
-
-            return HttpResponse::Found()
-                .append_header(("Location", format!("{}/list", ARGS.public_path_as_str())))
-                .finish();
-        }
-    }
-
+    let mut pastas = data.pastas.lock().unwrap();
     remove_expired(&mut pastas);
 
-    HttpResponse::Ok()
-        .content_type("text/html; charset=utf-8")
-        .body(ErrorTemplate { args: &ARGS }.render().unwrap())
+    let Some(pasta) = pastas.iter().find(|pasta| pasta.id == id) else {
+        return not_found_page();
+    };
+
+    if !pasta.editable || pasta.write_requires_password() || pasta.write_refused() {
+        return redirect_to(format!(
+            "{}/auth_remove_private/{}",
+            ARGS.public_path_as_str(),
+            pasta.id_as_animals()
+        ));
+    }
+
+    HttpResponse::MethodNotAllowed()
+        .content_type("text/plain; charset=utf-8")
+        .body(crate::i18n::tr("Use POST to remove this upload."))
 }
 
 #[post("/remove/{id}")]
@@ -74,89 +47,47 @@ pub async fn post_remove(
     id: web::Path<String>,
     payload: Multipart,
 ) -> Result<HttpResponse, Error> {
-    let id = if ARGS.hash_ids {
-        hashid_to_u64(&id).unwrap_or(0)
-    } else {
-        to_u64(&id.into_inner()).unwrap_or(0)
+    let Some(id) = parse_id(id.as_str()) else {
+        return Ok(not_found_page());
     };
-
-    let mut pastas = data.pastas.lock().unwrap();
-
-    remove_expired(&mut pastas);
 
     let password = auth::password_from_multipart(payload).await?;
 
-    for (i, pasta) in pastas.iter().enumerate() {
-        if pasta.id == id {
-            if pastas[i].write_requires_password() || pastas[i].write_refused() || !pastas[i].editable {
-                if password != *"" {
-                    let mut is_password_correct = false;
+    let mut pastas = data.pastas.lock().unwrap();
+    remove_expired(&mut pastas);
 
-                    // 管理员密码始终可以删除
-                    if password == *ARGS.auth_admin_password {
-                        is_password_correct = true;
-                    }
+    let Some(index) = pastas.iter().position(|pasta| pasta.id == id) else {
+        return Ok(not_found_page());
+    };
 
-                    // write 权限携带的密码
-                    if !is_password_correct && auth::verify_write_password(&pastas[i], &password) {
-                        is_password_correct = true;
-                    }
+    let needs_password = !pastas[index].editable
+        || pastas[index].write_requires_password()
+        || pastas[index].write_refused();
+    if needs_password {
+        if password.is_empty() {
+            return Ok(redirect_to(format!(
+                "{}/auth_remove_private/{}",
+                ARGS.public_path_as_str(),
+                pastas[index].id_as_animals()
+            )));
+        }
 
-                    if is_password_correct {
-                // remove the directory and all its contents
-                if fs::remove_dir_all(format!(
-                    "{}/attachments/{}/",
-                    ARGS.data_dir,
-                    pasta.id_as_animals()
-                ))
-                .is_err()
-                {
-                    log::error!("Failed to delete directory for {}!", pasta.id_as_animals())
-                }
-
-                        // remove it from in-memory pasta list
-                        pastas.remove(i);
-
-                        delete(Some(&pastas), Some(id));
-
-                        return Ok(HttpResponse::Found()
-                            .append_header((
-                                "Location",
-                                format!("{}/list", ARGS.public_path_as_str()),
-                            ))
-                            .finish());
-                    } else {
-                        return Ok(HttpResponse::Found()
-                            .append_header((
-                                "Location",
-                                format!("{}/auth_remove_private/{}/incorrect", ARGS.public_path_as_str(), pasta.id_as_animals()),
-                            ))
-                            .finish());
-                    }
-                } else {
-                    return Ok(HttpResponse::Found()
-                        .append_header((
-                            "Location",
-                            format!("{}/auth_remove_private/{}/incorrect", ARGS.public_path_as_str(), pasta.id_as_animals()),
-                        ))
-                        .finish());
-                }
-            }
-
-            return Ok(HttpResponse::Found()
-                .append_header((
-                    "Location",
-                    format!(
-                        "{}/uploaded/{}",
-                        ARGS.public_path_as_str(),
-                        pastas[i].id_as_animals()
-                    ),
-                ))
-                .finish());
+        let mut password_correct = password == *ARGS.auth_admin_password;
+        if !password_correct {
+            password_correct = auth::verify_write_password(&pastas[index], &password);
+        }
+        if !password_correct {
+            return Ok(redirect_to(format!(
+                "{}/auth_remove_private/{}/incorrect",
+                ARGS.public_path_as_str(),
+                pastas[index].id_as_animals()
+            )));
         }
     }
 
-    Ok(HttpResponse::Ok()
-        .content_type("text/html; charset=utf-8")
-        .body(ErrorTemplate { args: &ARGS }.render().unwrap()))
+    remove_attachment_dirs(id);
+    pastas.remove(index);
+    delete(Some(&pastas), Some(id));
+
+    Ok(redirect_to(format!("{}/list", ARGS.public_path_as_str())))
 }

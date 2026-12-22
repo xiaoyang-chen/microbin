@@ -1,16 +1,16 @@
 use crate::args::Args;
 use crate::endpoints::create::{expiration_to_timestamp, is_valid_expiration, EXPIRATION_OPTIONS};
-use crate::endpoints::errors::ErrorTemplate;
-use crate::pasta::PastaFile;
-use crate::util::animalnumbers::to_u64;
+use crate::endpoints::errors::not_found_page;
+use crate::pasta::{
+    attachment_dir_for_write, find_storage_path, parse_id, physical_file_name, PastaFile,
+};
 use crate::util::auth;
 use crate::util::db::update;
-use crate::util::hashids::to_u64 as hashid_to_u64;
-use crate::util::misc::{decrypt, encrypt, encrypt_file, remove_expired};
+use crate::util::misc::{decrypt, encrypt, encrypt_file_to_temp, is_valid_url, remove_expired};
 use crate::{AppState, Pasta, ARGS};
 use actix_multipart::Multipart;
 use actix_web::error::{ErrorBadRequest, ErrorInternalServerError};
-use actix_web::{get, post, web, Error, HttpResponse};
+use actix_web::{get, post, web, Error, HttpRequest, HttpResponse};
 use askama::Template;
 use crate::i18n::filters;
 use bytes::BytesMut;
@@ -19,7 +19,7 @@ use futures::TryStreamExt;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
@@ -108,7 +108,7 @@ async fn parse_edit_form(mut payload: Multipart) -> Result<EditForm, Error> {
                 }
             };
 
-            let mut temp = NamedTempFile::new()
+            let mut temp = NamedTempFile::new_in(ARGS.data_dir.as_str())
                 .map_err(|_| ErrorInternalServerError("Failed to create temporary file"))?;
             let mut size = 0usize;
             while let Some(chunk) = field.try_next().await? {
@@ -147,10 +147,28 @@ async fn parse_edit_form(mut payload: Multipart) -> Result<EditForm, Error> {
                 )
             }
             "expiration" => form.expiration = Some(value),
-            "burn_after" if ARGS.enable_burn_after => {
-                form.burn_after = Some(value.trim().parse::<u64>().map_err(|_| {
-                    ErrorBadRequest(crate::i18n::tr("Invalid burn after value."))
-                })?)
+            "burn_after" => {
+                let value = value.trim();
+                if ARGS.enable_burn_after {
+                    let parsed = match value {
+                        "1" => 1,
+                        "10" => 10,
+                        "100" => 100,
+                        "1000" => 1000,
+                        "10000" => 10000,
+                        "0" => 0,
+                        _ => {
+                            return Err(ErrorBadRequest(crate::i18n::tr(
+                                "Invalid burn after value.",
+                            )));
+                        }
+                    };
+                    form.burn_after = Some(parsed);
+                } else if value != "0" {
+                    return Err(ErrorBadRequest(crate::i18n::tr(
+                        "Burn after reading is disabled by the administrator.",
+                    )));
+                }
             }
             "syntax_highlight" if ARGS.highlightsyntax => form.extension = Some(value),
             _ => {}
@@ -202,11 +220,12 @@ fn current_timestamp() -> i64 {
     }
 }
 
-fn unique_file_name(name: &str, used_names: &HashSet<String>) -> String {
-    if !used_names.contains(name) {
-        return name.to_string();
-    }
-
+fn unique_edit_file_name(
+    name: &str,
+    encrypted: bool,
+    used_names: &HashSet<String>,
+    used_physical: &HashSet<String>,
+) -> String {
     let path = Path::new(name);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let extension = path
@@ -215,117 +234,148 @@ fn unique_file_name(name: &str, used_names: &HashSet<String>) -> String {
         .map(|ext| format!(".{ext}"))
         .unwrap_or_default();
 
-    let mut counter = 1;
+    let mut counter = 0;
     loop {
-        let candidate = format!("{stem}-{counter}{extension}");
-        if !used_names.contains(&candidate) {
+        let candidate = if counter == 0 {
+            name.to_string()
+        } else {
+            format!("{stem}-{counter}{extension}")
+        };
+        let stored_name = if encrypted {
+            format!("{candidate}.enc")
+        } else {
+            candidate.clone()
+        };
+        if !used_names.contains(&candidate) && !used_physical.contains(&stored_name) {
             return candidate;
         }
         counter += 1;
     }
 }
 
-fn stored_file_path(
-    pasta: &Pasta,
-    file: &PastaFile,
-    encrypted: bool,
-    is_primary: bool,
-) -> PathBuf {
-    if encrypted {
-        let named = PathBuf::from(format!(
-            "{}/attachments/{}/{}.enc",
-            ARGS.data_dir,
-            pasta.id_as_animals(),
-            file.name()
-        ));
-        if named.exists() || !is_primary {
-            named
-        } else {
-            PathBuf::from(format!(
-                "{}/attachments/{}/data.enc",
-                ARGS.data_dir,
-                pasta.id_as_animals()
-            ))
-        }
-    } else {
-        PathBuf::from(format!(
-            "{}/attachments/{}/{}",
-            ARGS.data_dir,
-            pasta.id_as_animals(),
-            file.name()
-        ))
-    }
+struct PreparedEditFile {
+    file: PastaFile,
+    temp: NamedTempFile,
+    stored_name: String,
 }
 
-fn apply_file_changes(pasta: &mut Pasta, form: &EditForm) -> Result<(), Error> {
+fn apply_file_changes(pasta: &mut Pasta, form: &mut EditForm) -> Result<(), Error> {
     let encrypted = pasta.read_requires_password();
     let max_file_size_mb = if encrypted {
         ARGS.max_file_size_encrypted_mb
     } else {
         ARGS.max_file_size_unencrypted_mb
     };
-    let max_file_size_bytes = max_file_size_mb * 1024 * 1024;
+    let max_file_size_bytes = max_file_size_mb.saturating_mul(1024 * 1024) as u64;
 
     if form
         .new_files
         .iter()
-        .any(|uploaded| uploaded.file.size.as_u64() > max_file_size_bytes as u64)
+        .any(|uploaded| uploaded.file.size.as_u64() > max_file_size_bytes)
     {
         return Err(ErrorBadRequest(crate::i18n::tr("File exceeded size limit.")));
     }
 
-    let mut existing_files = Vec::new();
+    let mut existing_files: Vec<(PastaFile, bool)> = Vec::new();
     if let Some(file) = &pasta.file {
-        existing_files.push(file.clone());
+        existing_files.push((file.clone(), true));
     }
     if let Some(attachments) = &pasta.attachments {
-        existing_files.extend(attachments.iter().cloned());
+        existing_files.extend(attachments.iter().cloned().map(|file| (file, false)));
     }
 
     let kept_names: HashSet<&str> = form.keep_files.iter().map(String::as_str).collect();
     let mut used_names: HashSet<String> = existing_files
         .iter()
-        .map(|file| file.name().to_string())
+        .map(|(file, _)| file.name().to_string())
         .collect();
-    let attachment_dir = format!(
-        "{}/attachments/{}",
-        ARGS.data_dir,
-        pasta.id_as_animals()
-    );
-    fs::create_dir_all(&attachment_dir).map_err(|_| {
-        ErrorInternalServerError(crate::i18n::tr("Failed to create attachment directory"))
-    })?;
-
-    let mut new_files = Vec::new();
-    for uploaded in &form.new_files {
-        let name = unique_file_name(uploaded.file.name(), &used_names);
-        used_names.insert(name.clone());
-        let path = PathBuf::from(format!("{attachment_dir}/{name}"));
-
-        if fs::copy(uploaded.temp.path(), &path).is_err() {
-            let _ = fs::remove_file(&path);
-            return Err(ErrorInternalServerError("Failed to save uploaded file"));
-        }
-        if encrypted {
-            let path_str = path.to_string_lossy().to_string();
-            if encrypt_file(&form.read_password, &path_str).is_err() {
-                let _ = fs::remove_file(&path);
-                return Err(ErrorInternalServerError("Failed to encrypt file"));
+    let mut used_physical: HashSet<String> = HashSet::new();
+    for (file, is_primary) in &existing_files {
+        used_physical.insert(physical_file_name(file, encrypted));
+        if let Some(path) = find_storage_path(pasta.id, file, encrypted, *is_primary) {
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                used_physical.insert(name.to_string());
             }
         }
+    }
 
-        new_files.push(PastaFile {
-            name,
-            size: ByteSize::b(uploaded.file.size.as_u64()),
+    let read_password = form.read_password.clone();
+    let uploaded_files = std::mem::take(&mut form.new_files);
+    let mut prepared_files = Vec::new();
+    for UploadedEditFile {
+        file,
+        temp: plain_temp,
+    } in uploaded_files
+    {
+        let name = unique_edit_file_name(file.name(), encrypted, &used_names, &used_physical);
+        used_names.insert(name.clone());
+        let stored_name = if encrypted {
+            format!("{name}.enc")
+        } else {
+            name.clone()
+        };
+        used_physical.insert(stored_name.clone());
+        let size = file.size;
+
+        let temp = if encrypted {
+            let encrypted_temp =
+                encrypt_file_to_temp(&read_password, plain_temp.path(), Path::new(ARGS.data_dir.as_str()))
+                    .map_err(|error| {
+                        ErrorInternalServerError(format!("Failed to encrypt file: {error}"))
+                    })?;
+            drop(plain_temp);
+            encrypted_temp
+        } else {
+            plain_temp
+        };
+
+        prepared_files.push(PreparedEditFile {
+            file: PastaFile { name, size },
+            temp,
+            stored_name,
         });
     }
 
-    for (index, file) in existing_files.iter().enumerate() {
+    let attachment_dir = attachment_dir_for_write(pasta.id);
+    let mut persisted_paths = Vec::new();
+    let mut new_files = Vec::new();
+
+    if !prepared_files.is_empty() {
+        fs::create_dir_all(&attachment_dir).map_err(|error| {
+            ErrorInternalServerError(format!(
+                "Failed to create attachment directory: {error}"
+            ))
+        })?;
+
+        for item in prepared_files {
+            let target = attachment_dir.join(&item.stored_name);
+            if target.exists() {
+                for path in &persisted_paths {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(ErrorInternalServerError(crate::i18n::tr(
+                    "Attachment path collision.",
+                )));
+            }
+            if let Err(error) = item.temp.persist(&target) {
+                for path in &persisted_paths {
+                    let _ = fs::remove_file(path);
+                }
+                log::error!("Failed to persist attachment: {}", error.error);
+                return Err(ErrorInternalServerError(crate::i18n::tr(
+                    "Failed to save uploaded file.",
+                )));
+            }
+            persisted_paths.push(target);
+            new_files.push(item.file);
+        }
+    }
+
+    for (file, is_primary) in &existing_files {
         if !kept_names.contains(file.name()) {
-            let path = stored_file_path(pasta, file, encrypted, index == 0);
-            if path.exists() {
-                if let Err(e) = fs::remove_file(&path) {
-                    log::warn!("Failed to remove file {}: {}", path.display(), e);
+            if let Some(path) = find_storage_path(pasta.id, file, encrypted, *is_primary) {
+                if let Err(error) = fs::remove_file(&path) {
+                    log::warn!("Failed to remove file {}: {}", path.display(), error);
                 }
             }
         }
@@ -333,7 +383,8 @@ fn apply_file_changes(pasta: &mut Pasta, form: &EditForm) -> Result<(), Error> {
 
     let mut files: Vec<PastaFile> = existing_files
         .into_iter()
-        .filter(|file| kept_names.contains(file.name()))
+        .filter(|(file, _)| kept_names.contains(file.name()))
+        .map(|(file, _)| file)
         .collect();
     files.extend(new_files);
     pasta.file = files.first().cloned();
@@ -356,7 +407,7 @@ fn apply_file_changes(pasta: &mut Pasta, form: &EditForm) -> Result<(), Error> {
 /// 1. **write**：`refuse` 一律拒绝；`password` 必须提供正确的 write 密码。
 /// 2. **read**：`password` 时必须提供正确的 read 密码，并用它重新加密正文
 ///    （正文与附件在存储时就是以 read 密码加密的）。
-fn apply_edit(pastas: &mut Vec<Pasta>, index: usize, form: &EditForm) -> Result<bool, Error> {
+fn apply_edit(pastas: &mut Vec<Pasta>, index: usize, form: &mut EditForm) -> Result<bool, Error> {
     if !pastas[index].editable || pastas[index].write_refused() {
         return Ok(false);
     }
@@ -367,13 +418,20 @@ fn apply_edit(pastas: &mut Vec<Pasta>, index: usize, form: &EditForm) -> Result<
         return Ok(false);
     }
 
+    let plain_content = form.content.to_owned();
+    let pasta_type = if !plain_content.is_empty() && is_valid_url(&plain_content) {
+        String::from("url")
+    } else {
+        String::from("text")
+    };
+
     let content = if pastas[index].read_requires_password() {
         if !auth::verify_read_password(&pastas[index], &form.read_password) {
             return Ok(false);
         }
-        encrypt(&form.content, &form.read_password)
+        encrypt(&plain_content, &form.read_password)
     } else {
-        form.content.to_owned()
+        plain_content
     };
 
     let new_expiration = match form.expiration.as_deref() {
@@ -408,6 +466,7 @@ fn apply_edit(pastas: &mut Vec<Pasta>, index: usize, form: &EditForm) -> Result<
     }
 
     pastas[index].content.replace_range(.., &content);
+    pastas[index].pasta_type = pasta_type;
     if let Some(expiration) = new_expiration {
         pastas[index].expiration = expiration;
     }
@@ -432,10 +491,26 @@ fn redirect_to(location: &str) -> HttpResponse {
         .finish()
 }
 
+fn is_xhr_request(request: &HttpRequest) -> bool {
+    request
+        .headers()
+        .get("X-Requested-With")
+        .and_then(|value| value.to_str().ok())
+        .map_or(false, |value| value.eq_ignore_ascii_case("XMLHttpRequest"))
+}
+
+fn success_redirect(request: &HttpRequest, location: String) -> HttpResponse {
+    if is_xhr_request(request) {
+        HttpResponse::Ok()
+            .append_header(("X-Microbin-Redirect", location))
+            .finish()
+    } else {
+        redirect_to(&location)
+    }
+}
+
 fn error_page() -> HttpResponse {
-    HttpResponse::Ok()
-        .content_type("text/html; charset=utf-8")
-        .body(ErrorTemplate { args: &ARGS }.render().unwrap())
+    not_found_page()
 }
 
 /// 进入编辑页前的统一判定：
@@ -478,10 +553,8 @@ fn edit_entry(pasta: &Pasta, status: &str) -> HttpResponse {
 pub async fn get_edit(data: web::Data<AppState>, id: web::Path<String>) -> HttpResponse {
     let mut pastas = data.pastas.lock().unwrap();
 
-    let id = if ARGS.hash_ids {
-        hashid_to_u64(&id).unwrap_or(0)
-    } else {
-        to_u64(&id.into_inner()).unwrap_or(0)
+    let Some(id) = parse_id(id.as_str()) else {
+        return error_page();
     };
 
     remove_expired(&mut pastas);
@@ -504,10 +577,8 @@ pub async fn get_edit_with_status(
 
     let (id, status) = param.into_inner();
 
-    let intern_id = if ARGS.hash_ids {
-        hashid_to_u64(&id).unwrap_or(0)
-    } else {
-        to_u64(&id).unwrap_or(0)
+    let Some(intern_id) = parse_id(&id) else {
+        return error_page();
     };
 
     remove_expired(&mut pastas);
@@ -531,10 +602,8 @@ pub async fn post_edit_private(
     id: web::Path<String>,
     payload: Multipart,
 ) -> Result<HttpResponse, Error> {
-    let id = if ARGS.hash_ids {
-        hashid_to_u64(&id).unwrap_or(0)
-    } else {
-        to_u64(&id.into_inner()).unwrap_or(0)
+    let Some(id) = parse_id(id.as_str()) else {
+        return Ok(error_page());
     };
 
     let password = auth::password_from_multipart(payload).await?;
@@ -596,14 +665,13 @@ pub async fn post_submit_edit_private(
     data: web::Data<AppState>,
     id: web::Path<String>,
     payload: Multipart,
+    request: HttpRequest,
 ) -> Result<HttpResponse, Error> {
-    let id = if ARGS.hash_ids {
-        hashid_to_u64(&id).unwrap_or(0)
-    } else {
-        to_u64(&id.into_inner()).unwrap_or(0)
+    let Some(id) = parse_id(id.as_str()) else {
+        return Ok(error_page());
     };
 
-    let form = parse_edit_form(payload).await?;
+    let mut form = parse_edit_form(payload).await?;
 
     // get access to the pasta collection
     let mut pastas = data.pastas.lock().unwrap();
@@ -616,7 +684,7 @@ pub async fn post_submit_edit_private(
         None => return Ok(error_page()),
     };
 
-    if !apply_edit(&mut pastas, index, &form)? {
+    if !apply_edit(&mut pastas, index, &mut form)? {
         return Ok(redirect_to(&format!(
             "{}/edit/{}/incorrect",
             ARGS.public_path_as_str(),
@@ -624,11 +692,14 @@ pub async fn post_submit_edit_private(
         )));
     }
 
-    Ok(redirect_to(&format!(
-        "{}/auth/{}/success?saved=1",
-        ARGS.public_path_as_str(),
-        pastas[index].id_as_animals()
-    )))
+    Ok(success_redirect(
+        &request,
+        format!(
+            "{}/auth/{}/success?saved=1",
+            ARGS.public_path_as_str(),
+            pastas[index].id_as_animals()
+        ),
+    ))
 }
 
 #[post("/edit/{id}")]
@@ -636,14 +707,13 @@ pub async fn post_edit(
     data: web::Data<AppState>,
     id: web::Path<String>,
     payload: Multipart,
+    request: HttpRequest,
 ) -> Result<HttpResponse, Error> {
-    let id = if ARGS.hash_ids {
-        hashid_to_u64(&id).unwrap_or(0)
-    } else {
-        to_u64(&id.into_inner()).unwrap_or(0)
+    let Some(id) = parse_id(id.as_str()) else {
+        return Ok(error_page());
     };
 
-    let form = parse_edit_form(payload).await?;
+    let mut form = parse_edit_form(payload).await?;
 
     let mut pastas = data.pastas.lock().unwrap();
 
@@ -654,7 +724,7 @@ pub async fn post_edit(
         None => return Ok(error_page()),
     };
 
-    if !apply_edit(&mut pastas, index, &form)? {
+    if !apply_edit(&mut pastas, index, &mut form)? {
         return Ok(redirect_to(&format!(
             "{}/edit/{}/incorrect",
             ARGS.public_path_as_str(),
@@ -662,9 +732,12 @@ pub async fn post_edit(
         )));
     }
 
-    Ok(redirect_to(&format!(
-        "{}/uploaded/{}?saved=1",
-        ARGS.public_path_as_str(),
-        pastas[index].id_as_animals()
-    )))
+    Ok(success_redirect(
+        &request,
+        format!(
+            "{}/uploaded/{}?saved=1",
+            ARGS.public_path_as_str(),
+            pastas[index].id_as_animals()
+        ),
+    ))
 }

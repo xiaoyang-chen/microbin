@@ -10,8 +10,12 @@ pub struct ErrorTemplate<'a> {
     pub args: &'a Args,
 }
 
-pub async fn not_found() -> Result<HttpResponse, Error> {
-    Ok(HttpResponse::Ok()
+pub fn not_found_page() -> HttpResponse {
+    HttpResponse::NotFound()
         .content_type("text/html; charset=utf-8")
-        .body(ErrorTemplate { args: &ARGS }.render().unwrap()))
+        .body(ErrorTemplate { args: &ARGS }.render().unwrap())
+}
+
+pub async fn not_found() -> Result<HttpResponse, Error> {
+    Ok(not_found_page())
 }

@@ -435,6 +435,7 @@ static ZH: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
         // ---- 服务端返回给浏览器的提示 ----
         "Expiration exceeds maximum allowed" => "有效期超出允许的最大值",
         "Invalid UTF-8 in content" => "内容不是合法的 UTF-8 编码",
+        "Invalid UTF-8 in form field" => "表单字段不是合法的 UTF-8 编码",
         "File exceeded size limit." => "文件超出大小限制。",
         "Failed to create attachment directory" => "创建附件目录失败",
         "Invalid burn after value." => "阅后即焚次数无效。",
@@ -540,7 +541,7 @@ static ZH_HELP: &[(&str, &str)] = &[
     ("public-path", "对外公开的完整路径前缀"),
     ("short-path", "短链接使用的路径前缀"),
     ("uploader-password", "上传者密码，设置后上传需要验证"),
-    ("readonly", "上传后不可编辑"),
+    ("readonly", "拒绝新建上传（已有上传仍可读取）；若同时设置上传者密码，则新建上传需要校验该密码"),
     ("show-read-stats", "显示阅读次数统计"),
     ("title", "页面标题"),
     ("threads", "工作线程数"),

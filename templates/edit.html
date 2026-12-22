@@ -114,7 +114,6 @@
                     <option value="rb"{% if pasta.extension == "rb" %} selected{% endif %}>Ruby</option>
                     <option value="sc"{% if pasta.extension == "sc" %} selected{% endif %}>Scala</option>
                     <option value="swift"{% if pasta.extension == "swift" %} selected{% endif %}>Swift</option>
-                    <option value="json">TOML</option>
                     <option value="yaml"{% if pasta.extension == "yaml" %} selected{% endif %}>YAML</option>
                     <option value="json"{% if pasta.extension == "json" %} selected{% endif %}>JSON</option>
                     <option value="xml"{% if pasta.extension == "xml" %} selected{% endif %}>XML</option>
@@ -262,26 +261,25 @@
         return fallbackCopySavedLink(text);
     }
 
-    let editClipboardWrite = null;
-
-    function copyEditLinkBeforeSave() {
-        if (editClipboardWrite) return editClipboardWrite;
-        sessionStorage.removeItem(SAVED_LINK_COPY_KEY);
-        editClipboardWrite = writeSavedLinkToClipboard(editShareURL)
-            .then(() => {
-                sessionStorage.setItem(SAVED_LINK_COPY_KEY, editShareURL);
-            })
-            .catch((error) => {
-                console.error("Failed to copy saved link:", error);
-            });
-        return editClipboardWrite;
-    }
-
-    if (editSaveButton) {
-        editSaveButton.addEventListener('click', () => {
-            if (typeof fileOversized === "function" && fileOversized()) return;
-            copyEditLinkBeforeSave();
-        });
+    // 浏览器只在用户手势内允许写剪贴板。保存成功后还要等 XHR 返回，
+    // 因此先用等待解析的 Promise 发起写入，确认保存成功后再完成链接内容。
+    function writeSavedLinkWhenReady(linkPromise) {
+        if (navigator.clipboard && navigator.clipboard.write && window.ClipboardItem) {
+            try {
+                const blobPromise = linkPromise.then(
+                    (text) => new Blob([text], { type: "text/plain" })
+                );
+                return navigator.clipboard.write([
+                    new ClipboardItem({ "text/plain": blobPromise })
+                ]).catch((error) => {
+                    console.error("Deferred clipboard write failed:", error);
+                    return linkPromise.then((text) => writeSavedLinkToClipboard(text));
+                });
+            } catch (error) {
+                console.error("Deferred clipboard copy unavailable:", error);
+            }
+        }
+        return linkPromise.then((text) => writeSavedLinkToClipboard(text));
     }
 
     document.querySelectorAll('.remove-existing-file').forEach((button) => {
@@ -507,16 +505,86 @@
         event.preventDefault();
         editSubmitting = true;
 
-        const clipboardWrite = copyEditLinkBeforeSave();
-
         if (editSaveButton) {
             editSaveButton.disabled = true;
             editSaveButton.value = "Saving...";
         }
 
-        clipboardWrite.finally(() => {
-            HTMLFormElement.prototype.submit.call(editForm);
+        sessionStorage.removeItem(SAVED_LINK_COPY_KEY);
+
+        let resolveSavedLink;
+        let rejectSavedLink;
+        const savedLinkPromise = new Promise((resolve, reject) => {
+            resolveSavedLink = resolve;
+            rejectSavedLink = reject;
         });
+        const clipboardWrite = writeSavedLinkWhenReady(savedLinkPromise);
+        clipboardWrite.catch(() => {});
+
+        function restoreSaveButton() {
+            editSubmitting = false;
+            if (editSaveButton) {
+                editSaveButton.disabled = false;
+                editSaveButton.value = "{{ "Save"|t }}";
+            }
+        }
+
+        function savedUploadURL() {
+            const redirectHeader = xhr.getResponseHeader("X-Microbin-Redirect");
+            if (redirectHeader) {
+                return new URL(redirectHeader, window.location.href);
+            }
+            const responseURL = new URL(xhr.responseURL || editForm.action, window.location.href);
+            return responseURL.searchParams.get("saved") === "1" ? responseURL : null;
+        }
+
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', editForm.action, true);
+        xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+
+        xhr.onload = function () {
+            const successfulResponse = xhr.status >= 200 && xhr.status < 300;
+            const finalURL = successfulResponse ? savedUploadURL() : null;
+
+            if (finalURL) {
+                resolveSavedLink(editShareURL);
+                clipboardWrite
+                    .then(() => {
+                        sessionStorage.setItem(SAVED_LINK_COPY_KEY, editShareURL);
+                    })
+                    .catch((error) => {
+                        console.error("Failed to copy saved link:", error);
+                    })
+                    .finally(() => {
+                        window.location.href = finalURL.href;
+                    });
+                return;
+            }
+
+            rejectSavedLink(new Error("Edit failed"));
+            restoreSaveButton();
+
+            if (successfulResponse) {
+                const responseURL = new URL(xhr.responseURL || editForm.action, window.location.href);
+                if (responseURL.href !== window.location.href) {
+                    window.location.href = responseURL.href;
+                    return;
+                }
+            }
+            if (editSaveButton) {
+                editSaveButton.value = "Failed";
+            }
+        };
+
+        xhr.onerror = function () {
+            rejectSavedLink(new Error("Edit failed"));
+            restoreSaveButton();
+            if (editSaveButton) {
+                editSaveButton.value = "Failed";
+            }
+        };
+
+        xhr.send(new FormData(editForm));
     };
 </script>
 

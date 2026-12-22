@@ -8,14 +8,18 @@
   <button id="copy-redirect-button" class="small-button" style="margin-right:
   0.5rem">{{ "Copy Redirect"|t }}</button>
   {%- endif %}
+  {%- endif %}
   <a id="share-link" style="margin-right: 1rem" href="{% if args.short_path_as_str() != "" %}{{ args.short_path_as_str() }}/p/{{pasta.id_as_animals()}}{% else %}{{ args.public_path_as_str() }}/uploaded/{{pasta.id_as_animals()}}{% endif %}">{{ "Share"|t }}</a>
-  {%- endif %} {% if args.qr && args.public_path_as_str() != "" %}
+  {% if args.qr && args.public_path_as_str() != "" %}
   <a style="margin-right: 1rem" href="{{ args.public_path_as_str()  }}/qr/{{pasta.id_as_animals()}}">{{ "QR"|t }}</a>
   {%- endif %} {% if pasta.can_edit() %}
   <a style="margin-right: 1rem" href="{{ args.public_path_as_str()  }}/edit/{{pasta.id_as_animals()}}">{{ "Edit"|t }}</a>
   {%- endif %}
   {% if pasta.can_remove() %}
-  <a style="margin-right: 1rem" href="{{ args.public_path_as_str()  }}/remove/{{pasta.id_as_animals()}}">{{ "Remove"|t }}</a>
+  <form method="POST" action="{{ args.public_path_as_str() }}/remove/{{pasta.id_as_animals()}}" enctype="multipart/form-data" style="display:inline; margin-right:1rem;">
+    <input type="hidden" name="remove" value="1" />
+    <button type="submit" style="background:none;border:none;padding:0;color:inherit;font:inherit;text-decoration:underline;cursor:pointer;">{{ "Remove"|t }}</button>
+  </form>
   {%- endif %}
   <a style="margin-right: 1rem" href="{{ args.public_path_as_str() }}/">{{ "New Page"|t }}</a>
  
@@ -68,7 +72,7 @@
 {% if pasta.file.is_some() && !pasta.file_embeddable() && !pasta.attachments.is_some() %}
 <span style="margin-left: auto; margin-right: auto; display: flex;
     justify-content: center; align-items: center;">
-  <p style="font-size: small;">{{pasta.file.as_ref().unwrap().name()}}
+  <p style="font-size: small;">{{pasta.file.as_ref().unwrap().name_html_escaped()}}
     [{{pasta.file.as_ref().unwrap().size}}]</p>
   <a href="{{ args.public_path_as_str()}}/file/{{pasta.id_as_animals()}}" id="download-link">
     <button class="download-button" autofocus>{{ "Download"|t }}</button>
@@ -82,7 +86,7 @@ pasta.file_embeddable() && !pasta.attachments.is_some() %}
 <img id="embed" data-previewable title="{{ "Double-click to preview"|t }}" src="{{ args.public_path_as_str()}}/file/{{pasta.id_as_animals()}}" style="max-height: 50vh; max-width: 100%; height: auto; width: auto;" />
 <span style="margin-left: auto; margin-right: auto; display: flex;
   justify-content: center; align-items: center;">
-  <p style="font-size: small;">{{pasta.file.as_ref().unwrap().name()}}
+  <p style="font-size: small;">{{pasta.file.as_ref().unwrap().name_html_escaped()}}
     [{{pasta.file.as_ref().unwrap().size}}]</p>
   <a href="{{ args.public_path_as_str()      }}/file/{{pasta.id_as_animals()}}" id="download-link" download>
     <button class="download-button" autofocus>{{ "Download"|t }}</button>
@@ -96,7 +100,7 @@ pasta.file_embeddable() && !pasta.attachments.is_some() %}
 <video id="embed" controls src="{{ args.public_path_as_str()}}/file/{{pasta.id_as_animals()}}" height="300"></video>
 <span style="margin-left: auto; margin-right: auto; display: flex;
   justify-content: center; align-items: center;">
-  <p style="font-size: small;">{{pasta.file.as_ref().unwrap().name()}}
+  <p style="font-size: small;">{{pasta.file.as_ref().unwrap().name_html_escaped()}}
     [{{pasta.file.as_ref().unwrap().size}}]</p>
   <a href="{{ args.public_path_as_str()      }}/file/{{pasta.id_as_animals()}}" download id="download-link">
     <button class="download-button">{{ "Download"|t }}</button>
@@ -130,22 +134,22 @@ pasta.file_embeddable() && !pasta.attachments.is_some() %}
             {% if pasta.file.is_some() %}
             {% let file = pasta.file.as_ref().unwrap() %}
             <tr>
-                <td style="padding: 8px;">{{ file.name() }}</td>
+                <td style="padding: 8px;">{{ file.name_html_escaped() }}</td>
                 <td style="padding: 8px;">{{ file.size }}</td>
                 <td style="padding: 8px;">
                     <a href="{{ args.public_path_as_str() }}/file/{{pasta.id_as_animals()}}?fname={{ file.url_encoded_name() }}"
-                       class="download-link" data-filename="{{ file.name() }}"
+                       class="download-link" data-filename="{{ file.name_attr_escaped() }}"
                        download>{{ "Download"|t }}</a>
                 </td>
             </tr>
             {% endif %}
             {% for file in pasta.attachments.as_ref().unwrap() %}
             <tr>
-                <td style="padding: 8px;">{{ file.name() }}</td>
+                <td style="padding: 8px;">{{ file.name_html_escaped() }}</td>
                 <td style="padding: 8px;">{{ file.size }}</td>
                 <td style="padding: 8px;">
                     <a href="{{ args.public_path_as_str() }}/file/{{pasta.id_as_animals()}}?fname={{ file.url_encoded_name() }}"
-                       class="download-link" data-filename="{{ file.name() }}"
+                       class="download-link" data-filename="{{ file.name_attr_escaped() }}"
                        download>{{ "Download"|t }}</a>
                 </td>
             </tr>
@@ -183,12 +187,17 @@ pasta.file_embeddable() && !pasta.attachments.is_some() %}
   const te = new TextEncoder();
 
   // {% if pasta.extension == "auto" %}
-  onload = (event) => {
+  window.addEventListener("load", () => {
+    if (!contentElement || !content || content.trim() === "") return;
     contentElement.innerHTML = content;
-    hljs.highlightAll();
-    contentElement.innerHTML =
-      wrapStringInCodeLines(contentElement.innerHTML);
-  };
+    if (typeof hljs !== "undefined") {
+      hljs.highlightAll();
+    }
+    if (typeof wrapStringInCodeLines === "function") {
+      contentElement.innerHTML =
+        wrapStringInCodeLines(contentElement.innerHTML);
+    }
+  }, { once: true });
   // {% endif %}
 
 

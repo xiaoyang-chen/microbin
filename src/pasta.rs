@@ -2,8 +2,10 @@ use bytesize::ByteSize;
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::args::ARGS;
@@ -22,7 +24,12 @@ impl PastaFile {
     pub fn from_unsanitized(path: &str) -> Result<Self, &'static str> {
         let path = Path::new(path);
         let name = path.file_name().ok_or("Path did not contain a file name")?;
-        let name = name.to_string_lossy().replace(' ', "_");
+        let raw_name = name.to_string_lossy();
+        let name = sanitize_filename::sanitize(raw_name.as_ref());
+        let name = sanitize_filename::sanitize(name.replace(' ', "_"));
+        if name.is_empty() || name == "." || name == ".." {
+            return Err("File name was empty after sanitizing");
+        }
         Ok(Self {
             name,
             size: ByteSize::b(0),
@@ -39,6 +46,16 @@ impl PastaFile {
 
     pub fn display_name(&self) -> &str {
         self.name.strip_suffix(".enc").unwrap_or(&self.name)
+    }
+
+    pub fn display_name_html_escaped(&self) -> String {
+        html_escape::encode_text(self.display_name()).to_string()
+    }
+
+    pub fn display_name_attr_escaped(&self) -> String {
+        self.display_name_html_escaped()
+            .replace('"', "&quot;")
+            .replace('\'', "&#x27;")
     }
 
     pub fn name_html_escaped(&self) -> String {
@@ -70,6 +87,13 @@ impl PastaFile {
 
     pub fn embeddable(&self) -> bool {
         self.is_image() || self.is_video()
+    }
+
+    /// 只有栅格图片和视频才在 `?preview=true` 时允许内联展示。
+    /// SVG 与 HTML 等同源主动内容一律强制下载，避免存储型 XSS。
+    pub fn is_safe_inline(&self) -> bool {
+        let lowercase_name = self.name.to_lowercase();
+        self.embeddable() && !lowercase_name.ends_with(".svg")
     }
 
     pub fn extension(&self) -> String {
@@ -187,7 +211,7 @@ impl Default for WriteAccess {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Pasta {
     pub id: u64,
     pub content: String,
@@ -292,9 +316,10 @@ impl Pasta {
         self.editable && self.write_allowed()
     }
 
-    /// 是否允许删除：write 权限不是 refuse 时，页面上才展示删除入口。
+    /// 是否允许直接删除：仅当上传本身可编辑且 write 权限不是 refuse 时，
+    /// 页面才展示无需额外密码的删除入口。
     pub fn can_remove(&self) -> bool {
-        self.write_allowed()
+        self.editable && self.write_allowed()
     }
 
     pub fn created_as_string(&self) -> String {
@@ -444,6 +469,134 @@ impl Pasta {
 
     pub fn content_textarea_safe(&self) -> String {
         html_escape::encode_text(&self.content).to_string()
+    }
+}
+
+/// 解析 URL 中公开展示的上传 ID。无法解码时返回 `None`，绝不回退成 0。
+pub fn parse_id(value: &str) -> Option<u64> {
+    if ARGS.hash_ids {
+        crate::util::hashids::to_u64(value).ok()
+    } else {
+        crate::util::animalnumbers::to_u64(value).ok()
+    }
+}
+
+/// 同一上传可能的附件目录名：新的稳定数字目录，以及旧数据使用过的
+/// 动物名目录、hashid 目录。切换 `--hash-ids` 后旧附件仍可被找到。
+pub fn attachment_dir_names(id: u64) -> Vec<String> {
+    let mut names = Vec::with_capacity(3);
+    for name in [id.to_string(), to_animal_names(id), to_hashids(id)] {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+pub fn attachment_dir_candidates(id: u64) -> Vec<PathBuf> {
+    let root = PathBuf::from(&ARGS.data_dir).join("attachments");
+    attachment_dir_names(id)
+        .into_iter()
+        .map(|name| root.join(name))
+        .collect()
+}
+
+fn directory_has_entries(path: &Path) -> bool {
+    fs::read_dir(path)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
+/// 新上传使用与 `--hash-ids` 无关的数字目录；编辑旧上传时沿用已有目录。
+pub fn attachment_dir_for_write(id: u64) -> PathBuf {
+    let candidates = attachment_dir_candidates(id);
+    if let Some(dir) = candidates
+        .iter()
+        .find(|dir| directory_has_entries(dir.as_path()))
+    {
+        return dir.clone();
+    }
+    candidates
+        .into_iter()
+        .find(|dir| dir.is_dir())
+        .unwrap_or_else(|| {
+            PathBuf::from(&ARGS.data_dir)
+                .join("attachments")
+                .join(id.to_string())
+        })
+}
+
+pub fn find_attachment_dir(id: u64) -> Option<PathBuf> {
+    attachment_dir_candidates(id)
+        .into_iter()
+        .find(|dir| dir.is_dir())
+}
+
+pub fn remove_attachment_dirs(id: u64) {
+    for dir in attachment_dir_candidates(id) {
+        if dir.is_dir() {
+            if let Err(error) = fs::remove_dir_all(&dir) {
+                log::error!("Failed to remove attachment directory {}: {}", dir.display(), error);
+            }
+        }
+    }
+}
+
+pub fn physical_file_name(file: &PastaFile, encrypted: bool) -> String {
+    if encrypted {
+        format!("{}.enc", file.name())
+    } else {
+        file.name().to_string()
+    }
+}
+
+pub fn storage_path_candidates(
+    id: u64,
+    file: &PastaFile,
+    encrypted: bool,
+    is_primary: bool,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for dir in attachment_dir_candidates(id) {
+        candidates.push(dir.join(physical_file_name(file, encrypted)));
+        if encrypted && is_primary {
+            candidates.push(dir.join("data.enc"));
+        }
+    }
+    candidates
+}
+
+pub fn find_storage_path(
+    id: u64,
+    file: &PastaFile,
+    encrypted: bool,
+    is_primary: bool,
+) -> Option<PathBuf> {
+    storage_path_candidates(id, file, encrypted, is_primary)
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+pub fn unique_file_name(name: &str, used_names: &HashSet<String>) -> String {
+    if !used_names.contains(name) {
+        return name.to_string();
+    }
+
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+
+    let mut counter = 1;
+    loop {
+        let candidate = format!("{stem}-{counter}{extension}");
+        if !used_names.contains(&candidate) {
+            return candidate;
+        }
+        counter += 1;
     }
 }
 

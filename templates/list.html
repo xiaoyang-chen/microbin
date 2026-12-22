@@ -77,7 +77,10 @@
                     </td>
                     <td>
                         {% if pasta.can_remove() %}
-                        <a href="{{ args.public_path_as_str() }}/remove/{{pasta.id_as_animals()}}">{{ "Remove"|t }}</a>
+                        <form method="POST" action="{{ args.public_path_as_str() }}/remove/{{pasta.id_as_animals()}}" enctype="multipart/form-data" style="display:inline;">
+                            <input type="hidden" name="remove" value="1" />
+                            <button type="submit" style="background:none;border:none;padding:0;color:inherit;font:inherit;text-decoration:underline;cursor:pointer;">{{ "Remove"|t }}</button>
+                        </form>
                         {%- endif %}
                     </td>
                 </tr>
@@ -139,7 +142,10 @@
                     </td>
                     <td>
                         {% if pasta.can_remove() %}
-                        <a href="{{ args.public_path_as_str() }}/remove/{{pasta.id_as_animals()}}">{{ "Remove"|t }}</a>
+                        <form method="POST" action="{{ args.public_path_as_str() }}/remove/{{pasta.id_as_animals()}}" enctype="multipart/form-data" style="display:inline;">
+                            <input type="hidden" name="remove" value="1" />
+                            <button type="submit" style="background:none;border:none;padding:0;color:inherit;font:inherit;text-decoration:underline;cursor:pointer;">{{ "Remove"|t }}</button>
+                        </form>
                         {%- endif %}
                     </td>
                 </tr>

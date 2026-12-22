@@ -1,37 +1,43 @@
 use crate::args::ARGS;
-use crate::pasta::Pasta;
-use crate::util::animalnumbers::to_u64;
+use crate::pasta::{find_storage_path, parse_id, Pasta};
 use crate::util::auth;
-use crate::util::hashids::to_u64 as hashid_to_u64;
 use crate::util::misc::{decrypt, decrypt_file, remove_expired};
 use crate::AppState;
 use actix_multipart::Multipart;
-use actix_web::{get, post, web, Error, HttpResponse};
 use actix_web::error::ErrorInternalServerError;
+use actix_web::{get, post, web, Error, HttpResponse};
+use bytes::Bytes;
 use std::fs::File;
-use std::io::{Read, Seek, Write};
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::task::Poll;
 use zip::write::SimpleFileOptions;
 
-/// 在内存里查找上传的下标。
-fn find_index(pastas: &[Pasta], id: &str) -> Option<usize> {
-    let intern_id = if ARGS.hash_ids {
-        hashid_to_u64(id).unwrap_or(0)
-    } else {
-        to_u64(id).unwrap_or(0)
-    };
+fn add_file_to_zip(
+    zip: &mut zip::ZipWriter<File>,
+    name: &str,
+    path: &Path,
+    password: Option<&str>,
+    options: &SimpleFileOptions,
+) -> Result<(), Error> {
+    let mut file = File::open(path)?;
+    zip.start_file(name, options.clone())
+        .map_err(|error| ErrorInternalServerError(format!("create zip file fail: {error}")))?;
 
-    pastas.iter().position(|pasta| pasta.id == intern_id)
+    match password {
+        Some(password) => {
+            let contents = decrypt_file(password, &file)
+                .map_err(|_| ErrorInternalServerError("Failed to decrypt file"))?;
+            zip.write_all(&contents)?;
+        }
+        None => {
+            std::io::copy(&mut file, zip)?;
+        }
+    }
+
+    Ok(())
 }
 
-/// 把该上传的正文附件打包成 zip 返回。
-///
-/// * `password` 为 `None` 时，直接把磁盘上的文件塞进 zip —— 只有 read 权限为
-///   `allow` 时才会走到这里，此时磁盘上的就是明文。
-/// * `password` 为 `Some(..)` 时，文件在磁盘上是密文，逐个解密后以原始文件名
-///   放进 zip。
-///
-/// 上传的纯文字正文也会以 `{id}.txt` 的形式放进 zip；受 read 密码保护时先解密。
 fn build_zip(pasta: &Pasta, password: Option<&str>) -> Result<HttpResponse, Error> {
     let zip_file = tempfile::tempfile()?;
     let mut zip = zip::ZipWriter::new(zip_file);
@@ -43,101 +49,56 @@ fn build_zip(pasta: &Pasta, password: Option<&str>) -> Result<HttpResponse, Erro
     if !pasta.content.is_empty() {
         let content = match password {
             Some(password) => decrypt(&pasta.content, password).map_err(|_| {
-                actix_web::error::ErrorInternalServerError("Failed to decrypt content")
+                ErrorInternalServerError(crate::i18n::tr("Failed to decrypt content"))
             })?,
             None => pasta.content.to_owned(),
         };
         let text_filename = format!("{}.txt", pasta.id_as_animals());
-        zip.start_file(text_filename, options).map_err(|e| ErrorInternalServerError(format!("create zip file fail: {}", e)))?;
-        zip.write_all(content.as_bytes()).map_err(|e| ErrorInternalServerError(format!("write zip file fail: {}", e)))?;
+        zip.start_file(text_filename, options.clone())
+            .map_err(|error| ErrorInternalServerError(format!("create zip file fail: {error}")))?;
+        zip.write_all(content.as_bytes())
+            .map_err(|error| ErrorInternalServerError(format!("write zip file fail: {error}")))?;
     }
-
-    let mut add_file_to_zip =
-        |name: &str, path: PathBuf, password: Option<&str>| -> Result<(), std::io::Error> {
-            let mut f = File::open(path)?;
-
-            let contents = match password {
-                Some(password) => decrypt_file(password, &f).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::Other, "Failed to decrypt file")
-                })?,
-                None => {
-                    let mut buffer = Vec::new();
-                    f.read_to_end(&mut buffer)?;
-                    buffer
-                }
-            };
-
-            zip.start_file(name, options)?;
-            zip.write_all(&contents)?;
-            Ok(())
-        };
 
     let encrypted = password.is_some();
 
-    // Add primary file
     if let Some(file) = &pasta.file {
-        let final_path = if encrypted {
-            let primary = PathBuf::from(format!(
-                "{}/attachments/{}/{}.enc",
-                ARGS.data_dir,
-                pasta.id_as_animals(),
-                file.name()
-            ));
-            if primary.exists() {
-                primary
-            } else {
-                // 旧数据的兜底命名
-                PathBuf::from(format!(
-                    "{}/attachments/{}/data.enc",
-                    ARGS.data_dir,
-                    pasta.id_as_animals()
-                ))
-            }
-        } else {
-            PathBuf::from(format!(
-                "{}/attachments/{}/{}",
-                ARGS.data_dir,
-                pasta.id_as_animals(),
-                file.name()
-            ))
-        };
-
-        if final_path.exists() {
-            add_file_to_zip(file.name(), final_path, password)?;
+        if let Some(path) = find_storage_path(pasta.id, file, encrypted, true) {
+            add_file_to_zip(&mut zip, file.name(), &path, password, &options)?;
         }
     }
 
-    // Add attachments
     if let Some(attachments) = &pasta.attachments {
         for file in attachments {
-            let final_path = PathBuf::from(format!(
-                "{}/attachments/{}/{}{}",
-                ARGS.data_dir,
-                pasta.id_as_animals(),
-                file.name(),
-                if encrypted { ".enc" } else { "" }
-            ));
-
-            if final_path.exists() {
-                add_file_to_zip(file.name(), final_path, password)?;
+            if let Some(path) = find_storage_path(pasta.id, file, encrypted, false) {
+                add_file_to_zip(&mut zip, file.name(), &path, password, &options)?;
             }
         }
     }
 
-    let mut zip_file = zip.finish().map_err(actix_web::error::ErrorInternalServerError)?;
+    let mut zip_file = zip
+        .finish()
+        .map_err(|error| ErrorInternalServerError(format!("finish zip file fail: {error}")))?;
+    zip_file.flush()?;
+    zip_file.seek(SeekFrom::Start(0))?;
 
-    // Read the zip back into a buffer to send
-    zip_file.seek(std::io::SeekFrom::Start(0))?;
-    let mut buffer = Vec::new();
-    zip_file.read_to_end(&mut buffer)?;
+    let archive_name = format!("{}.zip", pasta.id_as_animals());
+    let mut file = zip_file;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let stream = futures::stream::poll_fn(move |_| match file.read(&mut buffer) {
+        Ok(0) => Poll::Ready(None),
+        Ok(size) => Poll::Ready(Some(Ok(Bytes::copy_from_slice(&buffer[..size])))),
+        Err(error) => Poll::Ready(Some(Err(error))),
+    });
 
     Ok(HttpResponse::Ok()
         .content_type("application/zip")
         .append_header((
             "Content-Disposition",
-            format!("attachment; filename=\"{}.zip\"", pasta.id_as_animals()),
+            format!("attachment; filename=\"{}\"", archive_name),
         ))
-        .body(buffer))
+        .append_header(("X-Content-Type-Options", "nosniff"))
+        .streaming(stream))
 }
 
 #[get("/archive/{id}")]
@@ -145,72 +106,72 @@ pub async fn get_archive(
     id: web::Path<String>,
     data: web::Data<AppState>,
 ) -> Result<HttpResponse, Error> {
-    // get access to the pasta collection
-    let mut pastas = data.pastas.lock().unwrap();
+    let Some(id) = parse_id(id.as_str()) else {
+        return Ok(HttpResponse::NotFound().finish());
+    };
 
-    // remove expired pastas (including this one if needed)
-    remove_expired(&mut pastas);
+    let pasta = {
+        let mut pastas = data.pastas.lock().unwrap();
+        remove_expired(&mut pastas);
+        pastas.iter().find(|pasta| pasta.id == id).cloned()
+    };
 
-    if let Some(index) = find_index(&pastas[..], &id.into_inner()) {
-        let pasta = &pastas[index];
+    let Some(pasta) = pasta else {
+        return Ok(HttpResponse::NotFound().finish());
+    };
 
-        // read 权限要求密码时，先引导到密码页（提交后走 post_archive）
-        if pasta.read_requires_password() {
-            return Ok(HttpResponse::Found()
-                .append_header((
-                    "Location",
-                    format!(
-                        "{}/auth_file/{}?to=archive",
-                        ARGS.public_path_as_str(),
-                        pasta.id_as_animals()
-                    ),
-                ))
-                .finish());
-        }
-
-        return build_zip(pasta, None);
+    if pasta.read_requires_password() {
+        return Ok(HttpResponse::Found()
+            .append_header((
+                "Location",
+                format!(
+                    "{}/auth_file/{}?to=archive",
+                    ARGS.public_path_as_str(),
+                    pasta.id_as_animals()
+                ),
+            ))
+            .finish());
     }
 
-    Ok(HttpResponse::NotFound().finish())
+    build_zip(&pasta, None)
 }
 
-/// 密码页提交后的落地处理：校验 read 密码，返回解密后的 zip。
 #[post("/archive/{id}")]
 pub async fn post_archive(
     id: web::Path<String>,
     data: web::Data<AppState>,
     payload: Multipart,
 ) -> Result<HttpResponse, Error> {
+    let Some(id) = parse_id(id.as_str()) else {
+        return Ok(HttpResponse::NotFound().finish());
+    };
     let password = auth::password_from_multipart(payload).await?;
 
-    // get access to the pasta collection
-    let mut pastas = data.pastas.lock().unwrap();
+    let pasta = {
+        let mut pastas = data.pastas.lock().unwrap();
+        remove_expired(&mut pastas);
+        pastas.iter().find(|pasta| pasta.id == id).cloned()
+    };
 
-    // remove expired pastas (including this one if needed)
-    remove_expired(&mut pastas);
+    let Some(pasta) = pasta else {
+        return Ok(HttpResponse::NotFound().finish());
+    };
 
-    if let Some(index) = find_index(&pastas[..], &id.into_inner()) {
-        let pasta = &pastas[index];
-
-        if pasta.read_requires_password() {
-            if !auth::verify_read_password(pasta, &password) {
-                return Ok(HttpResponse::Found()
-                    .append_header((
-                        "Location",
-                        format!(
-                            "{}/auth_file/{}/incorrect",
-                            ARGS.public_path_as_str(),
-                            pasta.id_as_animals()
-                        ),
-                    ))
-                    .finish());
-            }
-
-            return build_zip(pasta, Some(&password));
+    if pasta.read_requires_password() {
+        if !auth::verify_read_password(&pasta, &password) {
+            return Ok(HttpResponse::Found()
+                .append_header((
+                    "Location",
+                    format!(
+                        "{}/auth_file/{}/incorrect?to=archive",
+                        ARGS.public_path_as_str(),
+                        pasta.id_as_animals()
+                    ),
+                ))
+                .finish());
         }
-
-        return build_zip(pasta, None);
+        return build_zip(&pasta, Some(&password));
     }
 
-    Ok(HttpResponse::NotFound().finish())
+    build_zip(&pasta, None)
 }

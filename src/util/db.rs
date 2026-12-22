@@ -68,3 +68,21 @@ pub fn delete(pastas: Option<&Vec<Pasta>>, id: Option<u64>) {
         panic!("{}", PANIC_MSG);
     }
 }
+
+#[allow(unused)]
+pub fn delete_many(pastas: Option<&Vec<Pasta>>, ids: &[u64]) {
+    if ids.is_empty() {
+        return;
+    }
+
+    if ARGS.json_db {
+        super::db_json::update_all(pastas.expect("Called delete_many() without passing Pasta vector"));
+    } else {
+        #[cfg(feature = "default")]
+        for id in ids {
+            super::db_sqlite::delete_by_id(*id);
+        }
+        #[cfg(not(feature = "default"))]
+        panic!("{}", PANIC_MSG);
+    }
+}

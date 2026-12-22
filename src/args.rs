@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 use crate::fs;
 use crate::pasta::{ReadAccess, WriteAccess};
 
@@ -117,6 +118,7 @@ pub struct Args {
     #[clap(long, env = "MICROBIN_UPLOADER_PASSWORD", hide_env_values = true)]
     pub uploader_password: Option<SecretArg>,
 
+    /// Reject new uploads (existing uploads stay readable). If --uploader-password is also set, new uploads must provide that password.
     #[clap(long, env = "MICROBIN_READONLY")]
     pub readonly: bool,
 
@@ -271,6 +273,23 @@ impl Args {
         }
     }
 
+    pub fn server_now_timestamp(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    pub fn server_timezone_offset_seconds(&self) -> i32 {
+        chrono::Local::now().offset().local_minus_utc()
+    }
+
+    pub fn uploader_password_configured(&self) -> bool {
+        self.uploader_password
+            .as_ref()
+            .map_or(false, |value| !value.trim().is_empty())
+    }
+
     /// HTTPS 默认开启；显式关闭后，只要配置了证书或私钥仍会自动开启。
     pub fn https_enabled(&self) -> bool {
         self.https || self.tls_cert_path().is_some() || self.tls_key_path().is_some()
@@ -306,15 +325,29 @@ impl Args {
 
     /// 启动时自检：找出**自相矛盾**的配置组合，返回给调用方打印。
     ///
-    /// 目前只覆盖一类问题：`--default-permissions` 里指定的默认档位，恰好是某个
-    /// 被 `--enable-*` 关掉的选项。此时新建表单不会渲染那个选项，浏览器会回退到
-    /// 同组的第一个选项，于是管理员配置的默认值被**静默改写**成另一个值。
+    /// 覆盖两类问题：Basic Auth 只配置一半、以及 `--default-permissions` 里指定
+    /// 的默认档位恰好是某个被 `--enable-*` 关掉的选项。
     ///
     /// 这里只报告、不修改行为：默认值该不该生效是运维的决定，程序只负责让他知道。
     /// 返回值按固定顺序排列，便于测试断言。
     pub fn config_warnings(&self) -> Vec<&'static str> {
         let defaults = self.default_permissions();
         let mut warnings = Vec::new();
+
+        let basic_user_configured = self
+            .auth_basic_username
+            .as_ref()
+            .map_or(false, |value| !value.trim().is_empty());
+        let basic_password_configured = self
+            .auth_basic_password
+            .as_ref()
+            .map_or(false, |value| !value.trim().is_empty());
+        if basic_user_configured != basic_password_configured {
+            warnings.push(
+                "MICROBIN_BASIC_AUTH_USERNAME and MICROBIN_BASIC_AUTH_PASSWORD must both be \
+                 configured for basic authentication to be enabled. Basic authentication is disabled.",
+            );
+        }
 
         if !self.enable_read_password && defaults.read == ReadAccess::Password {
             warnings.push(

@@ -1,7 +1,6 @@
 use actix_multipart::Multipart;
 use actix_web::dev::ServiceRequest;
-use actix_web::web::Bytes;
-use actix_web::{error, Error};
+use actix_web::{error, Error, HttpResponse};
 use actix_web_httpauth::extractors::basic::BasicAuth;
 use futures::TryStreamExt;
 
@@ -23,7 +22,21 @@ pub async fn auth_validator(
         {
             Ok(req)
         }
-        _ => Err((error::ErrorBadRequest(crate::i18n::tr("Invalid login details.")), req)),
+        _ => {
+            let message = crate::i18n::tr("Invalid login details.");
+            let response = HttpResponse::Unauthorized()
+                .insert_header(("WWW-Authenticate", "Basic realm=\"MicroBin\""))
+                .content_type("text/plain; charset=utf-8")
+                .body(message.clone());
+            Err((
+                error::InternalError::from_response(
+                    error::ErrorUnauthorized(message),
+                    response,
+                )
+                .into(),
+                req,
+            ))
+        }
     }
 }
 
@@ -32,11 +45,20 @@ pub async fn password_from_multipart(mut payload: Multipart) -> Result<String, E
 
     while let Some(mut field) = payload.try_next().await? {
         if field.name() == Some("password") {
-            let password_bytes = field.bytes(1024).await.unwrap_or(Ok(Bytes::new()))?;
-            password = String::from_utf8_lossy(&password_bytes).to_string();
+            password = multipart_field_to_string(field).await?;
         }
     }
     Ok(password)
+}
+
+pub async fn multipart_field_to_string(mut field: actix_multipart::Field) -> Result<String, Error> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = field.try_next().await? {
+        bytes.extend_from_slice(&chunk);
+    }
+
+    String::from_utf8(bytes)
+        .map_err(|_| error::ErrorBadRequest(crate::i18n::tr("Invalid UTF-8 in form field")))
 }
 
 // ---------------------------------------------------------------------------
